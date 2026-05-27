@@ -209,12 +209,27 @@ static int send_file(SendCtx *c, const char *abs, const char *rel) {
 
 static int send_path(SendCtx *c, const char *abs, const char *rel);
 
+// Directory names skipped during recursive sends: build artifacts and
+// virtualenvs — big and trivially regenerable. Add your own (e.g. "build",
+// "dist", "target") and rebuild. Hidden names (.git, .venv, …) are already
+// skipped by the leading-dot check in send_dir().
+static const char *IGNORE_DIRS[] = {
+    "node_modules", "ve", "venv", "__pycache__",
+};
+
+static int ignored_name(const char *name) {
+    for (size_t i = 0; i < sizeof IGNORE_DIRS / sizeof *IGNORE_DIRS; i++)
+        if (!strcmp(name, IGNORE_DIRS[i])) return 1;
+    return 0;
+}
+
 static int send_dir(SendCtx *c, const char *abs, const char *rel) {
     DIR *d = opendir(abs);
     if (!d) { perror(abs); return -1; }
     struct dirent *e; int rc = 0;
     while (!rc && (e = readdir(d))) {
         if (e->d_name[0] == '.') continue;  // skip hidden files and . ..
+        if (ignored_name(e->d_name)) { printf("  -- skipping %s\n", e->d_name); continue; }
         char a[4096], r[4096];
         snprintf(a, sizeof a, "%s/%s", abs, e->d_name);
         if (*rel) snprintf(r, sizeof r, "%s/%s", rel, e->d_name);
