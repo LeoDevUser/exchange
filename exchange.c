@@ -24,6 +24,7 @@
 
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 
@@ -39,6 +40,8 @@
 
 #define RESP_OK   0
 #define RESP_BAD  1
+
+#define WINDOW    256                // max files in flight before draining acks
 
 #pragma pack(push, 1)
 typedef struct {
@@ -84,9 +87,10 @@ static void hex64(const uint8_t sha[32], char out[65]) {
 }
 
 static void tune(int fd) {
-    int n = SOCKBUF;
+    int n = SOCKBUF, one = 1;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &n, sizeof n);
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &n, sizeof n);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 }
 
 static void show_progress(const char *name, uint64_t done, uint64_t total,
@@ -130,7 +134,41 @@ static void local_ips(void) {
 
 // ── SEND ──────────────────────────────────────────────────────────────────────
 
-static int send_file(int sock, const char *abs, const char *rel) {
+typedef struct {
+    int  sock;
+    int  inflight;     // files sent but not yet acknowledged
+    long files;        // total files sent
+    long failures;     // checksum failures reported by the receiver
+} SendCtx;
+
+// Reconcile per-file acks without stalling the send pipeline. The receiver
+// emits one Reply per file; instead of blocking on each (a full round-trip per
+// file — murder for many small files) we let acks trail behind. With final=0
+// we only block when WINDOW files are outstanding; otherwise we drain whatever
+// has arrived and return. final=1 blocks until every ack is in.
+static int drain_replies(SendCtx *c, int final) {
+    while (c->inflight > 0) {
+        Reply rep;
+        if (final || c->inflight >= WINDOW) {
+            if (readall(c->sock, &rep, sizeof rep)) return -1;
+        } else {
+            ssize_t r = recv(c->sock, &rep, sizeof rep, MSG_DONTWAIT);
+            if (r < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+                return -1;
+            }
+            if (r == 0) return -1;
+            if ((size_t)r < sizeof rep &&
+                readall(c->sock, (char *)&rep + r, sizeof rep - r)) return -1;
+        }
+        c->inflight--;
+        if (rep.code != RESP_OK) c->failures++;
+    }
+    return 0;
+}
+
+static int send_file(SendCtx *c, const char *abs, const char *rel) {
+    int sock = c->sock;
     struct stat st;
     if (stat(abs, &st)) { perror(abs); return -1; }
 
@@ -164,20 +202,14 @@ static int send_file(int sock, const char *abs, const char *rel) {
 
     if (writeall(sock, &ck, sizeof ck)) return -1;
 
-    Reply rep;
-    if (readall(sock, &rep, sizeof rep)) return -1;
-    if (rep.code != RESP_OK || memcmp(rep.sha, ck.sha, 32)) {
-        fprintf(stderr, "  [FAIL] checksum mismatch: %s\n", rel);
-        return -1;
-    }
-    char hx[65]; hex64(ck.sha, hx);
-    printf("  [OK]  %.16s...  %s\n", hx, rel);
-    return 0;
+    c->files++;
+    c->inflight++;
+    return drain_replies(c, 0);  // don't wait on this file's ack — keep the pipe full
 }
 
-static int send_path(int sock, const char *abs, const char *rel);
+static int send_path(SendCtx *c, const char *abs, const char *rel);
 
-static int send_dir(int sock, const char *abs, const char *rel) {
+static int send_dir(SendCtx *c, const char *abs, const char *rel) {
     DIR *d = opendir(abs);
     if (!d) { perror(abs); return -1; }
     struct dirent *e; int rc = 0;
@@ -187,16 +219,16 @@ static int send_dir(int sock, const char *abs, const char *rel) {
         snprintf(a, sizeof a, "%s/%s", abs, e->d_name);
         if (*rel) snprintf(r, sizeof r, "%s/%s", rel, e->d_name);
         else      snprintf(r, sizeof r, "%s",    e->d_name);
-        rc = send_path(sock, a, r);
+        rc = send_path(c, a, r);
     }
     closedir(d); return rc;
 }
 
-static int send_path(int sock, const char *abs, const char *rel) {
+static int send_path(SendCtx *c, const char *abs, const char *rel) {
     struct stat st;
     if (stat(abs, &st)) return -1;
-    if (S_ISREG(st.st_mode)) return send_file(sock, abs, rel);
-    if (S_ISDIR(st.st_mode)) return send_dir(sock, abs, rel);
+    if (S_ISREG(st.st_mode)) return send_file(c, abs, rel);
+    if (S_ISDIR(st.st_mode)) return send_dir(c, abs, rel);
     return 0;  // skip sockets, pipes, etc.
 }
 
@@ -214,6 +246,7 @@ static int do_send(const char *host, int port, int argc, char **argv) {
     freeaddrinfo(res);
     printf("Connected to %s:%d\n\n", host, port);
 
+    SendCtx ctx = { .sock = sock };
     int rc = 0;
     for (int i = 0; i < argc && !rc; i++) {
         char path[4096]; strncpy(path, argv[i], sizeof path - 1);
@@ -222,14 +255,20 @@ static int do_send(const char *host, int port, int argc, char **argv) {
             path[l-1] = '\0';
         const char *base = strrchr(path, '/');
         base = base ? base + 1 : path;
-        rc = send_path(sock, path, base);
+        rc = send_path(&ctx, path, base);
     }
 
     Hdr end = { MAGIC, PKT_END };
     writeall(sock, &end, sizeof end);
+    if (!rc && drain_replies(&ctx, 1)) rc = -1;  // collect outstanding acks
     close(sock);
-    if (!rc) puts("\nAll done.");
-    return rc;
+
+    if (!rc && ctx.failures)
+        fprintf(stderr, "\n%ld file(s) sent, %ld failed checksum.\n",
+                ctx.files, ctx.failures);
+    else if (!rc)
+        printf("\nAll done -- %ld file(s).\n", ctx.files);
+    return (rc || ctx.failures) ? 1 : 0;
 }
 
 // ── SERVE ─────────────────────────────────────────────────────────────────────
@@ -261,8 +300,9 @@ static void handle_client(int sock, const char *ip) {
         if (sl) { *sl = '\0'; mkdirp(tmp); }
 
         printf("  <- %s  (%.2f MB)\n", rel, h.file_size / (1024.0 * 1024));
-        FILE *f = fopen(out, "wb");
-        if (!f) { perror(out); break; }
+        int of = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (of < 0) { perror(out); break; }
+        if (h.file_size) posix_fallocate(of, 0, (off_t)h.file_size);
 
         EVP_MD_CTX *ctx = EVP_MD_CTX_new();
         EVP_DigestInit_ex(ctx, EVP_sha256(), NULL);
@@ -277,12 +317,12 @@ static void handle_client(int sock, const char *ip) {
             ssize_t r = read(sock, buf, want);
             if (r <= 0) { err = 1; break; }
             EVP_DigestUpdate(ctx, buf, r);
-            if (fwrite(buf, 1, r, f) != (size_t)r) { err = 1; break; }
+            if (writeall(of, buf, r)) { err = 1; break; }
             left -= r; got += r;
             show_progress(rel, got, h.file_size, t0);
         }
         putchar('\n');
-        fclose(f);
+        close(of);
         if (err) { EVP_MD_CTX_free(ctx); break; }
 
         // Read sender's checksum, compare with ours
@@ -299,10 +339,9 @@ static void handle_client(int sock, const char *ip) {
             char hx[65]; hex64(sha, hx);
             printf("  [OK]  %.16s...  %s\n", hx, rel);
         } else {
-            fputs("  [FAIL] checksum mismatch -- file may be corrupt!\n", stderr);
+            fprintf(stderr, "  [FAIL] checksum mismatch: %s\n", rel);
         }
-        writeall(sock, &rep, sizeof rep);
-        if (rep.code != RESP_OK) break;
+        if (writeall(sock, &rep, sizeof rep)) break;  // ack each file; one bad file won't abort the batch
     }
 }
 
